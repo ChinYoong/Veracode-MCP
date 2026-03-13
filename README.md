@@ -24,11 +24,26 @@ VERACODE_API_KEY=your_api_key
   "mcpServers": {
     "veracode": {
       "command": "python",
-      "args": ["d:/dev/Veracode/veracode-mcp/server.py"]
+      "args": ["server.py"],
+      "cwd": "C:/path/to/veracode-mcp"
     }
   }
 }
 ```
+
+> Set `cwd` to the full path of the `veracode-mcp` folder on your machine.  
+> Examples:
+> - Windows: `"cwd": "C:/Users/you/veracode-mcp"`
+> - macOS/Linux: `"cwd": "/home/you/veracode-mcp"`
+>
+> Not sure of the path? Run this in your terminal to print it:
+> ```bash
+> # Windows (PowerShell)
+> (Get-Item .\veracode-mcp).FullName
+>
+> # macOS / Linux
+> realpath ./veracode-mcp
+> ```
 
 Restart Cursor — that's it. Ask Cursor to run a Veracode scan and it will use the tools automatically.
 
