@@ -1,0 +1,4 @@
+mcp[cli]
+requests
+veracode-api-signing
+python-dotenv
