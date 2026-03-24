@@ -40,14 +40,19 @@ mcp = FastMCP(
         "  1. zip_build_output        — pack the bin/ folder\n"
         "  2. upload_and_scan         — send ZIP to Veracode\n"
         "  3. get_scan_status         — poll until status is 'Results Ready'\n"
-        "  4. get_findings            — read SAST findings and fix them\n"
-        "  5. (fix code, rebuild, repeat from step 1)\n\n"
-        "SCA (Software Composition Analysis) from a policy scan:\n"
-        "  • get_sca_findings         — parse third-party CVEs from a completed scan\n\n"
-        "SCA via the SCA REST API (agent-based / workspace scans):\n"
+        "  4. get_policy_status       — check overall policy compliance\n"
+        "  5. get_findings            — read SAST findings and fix them\n"
+        "  6. get_sca_findings        — retrieve SCA CVEs from the policy scan\n"
+        "  7. get_sca_licenses        — check license compliance for dependencies\n"
+        "  8. generate_security_report — create a full markdown security report\n"
+        "  9. (fix code, rebuild, repeat from step 1)\n\n"
+        "SCA via the Agent SCA REST API (repository/SourceClear scans):\n"
         "  1. list_sca_workspaces     — find your SCA workspace ID\n"
         "  2. list_sca_projects       — list projects in a workspace\n"
-        "  3. get_sca_vulnerabilities — retrieve CVEs for a workspace or project"
+        "  3. get_sca_vulnerabilities — retrieve CVEs for a workspace or project\n"
+        "  4. get_agent_sca_findings  — search by CVE across all agent-scanned repos\n\n"
+        "Note: get_sca_findings / get_sca_vulnerabilities cover Upload API policy\n"
+        "scans; get_agent_sca_findings covers Type:Repository / agent scans."
     ),
 )
 
@@ -550,6 +555,171 @@ def get_sca_vulnerabilities(workspace_id: str, project_id: str = "") -> str:
         lines.append(f"({len(ignored)} ignored issue(s) not shown)")
 
     return "\n".join(lines)
+
+
+# ── policy compliance ─────────────────────────────────────────────────────────
+
+@mcp.tool()
+def get_policy_status(app_id: str, build_id: str = "") -> str:
+    """
+    Get overall policy compliance status for a Veracode application.
+
+    Returns a summary showing:
+      - Overall policy pass/fail status and policy name
+      - SAST score, rating, and open/total flaw counts
+      - SCA policy compliance (license violations)
+      - Grace period status and breakdown of failure reasons
+
+    Args:
+        app_id:   Veracode numeric application ID.
+        build_id: Build ID (optional; omit to use the most recent build).
+
+    Returns:
+        Formatted policy compliance report.
+    """
+    client = _client()
+
+    status_info = client.get_build_info(app_id, build_id or None)
+    status      = status_info.get("status", "")
+    actual_bid  = build_id or status_info.get("build_id", "")
+
+    if status != "Results Ready":
+        return (
+            f"Scan not complete yet.\n"
+            f"  build_id : {actual_bid}\n"
+            f"  status   : {status}\n\n"
+            "Call get_scan_status to keep polling."
+        )
+
+    summary = client.get_policy_summary(actual_bid)
+    return client.format_policy_report(summary)
+
+
+@mcp.tool()
+def get_sca_licenses(app_id: str, build_id: str = "", policy_only: bool = False) -> str:
+    """
+    Retrieve SCA license information for third-party components.
+
+    Returns license details for all dependencies, highlighting any that violate
+    the configured policy (e.g. copyleft licenses such as GPL).
+
+    Args:
+        app_id:      Veracode numeric application ID.
+        build_id:    Build ID (optional; omit to use the most recent build).
+        policy_only: If true, only show components that violate license policy.
+
+    Returns:
+        Formatted license report showing libraries, their licenses, and
+        policy violation status.
+    """
+    client = _client()
+
+    status_info = client.get_build_info(app_id, build_id or None)
+    status      = status_info.get("status", "")
+    actual_bid  = build_id or status_info.get("build_id", "")
+
+    if status != "Results Ready":
+        return (
+            f"Scan not complete yet.\n"
+            f"  build_id : {actual_bid}\n"
+            f"  status   : {status}\n\n"
+            "Call get_scan_status to keep polling."
+        )
+
+    components = client.get_sca_components(actual_bid)
+    return client.format_sca_licenses_report(components, policy_only=policy_only)
+
+
+@mcp.tool()
+def generate_security_report(
+    app_id: str,
+    build_id: str = "",
+    output_path: str = "",
+    app_name: str = "",
+) -> str:
+    """
+    Generate a comprehensive security report in markdown format.
+
+    Creates a full report covering:
+      - Policy compliance status with failure reasons
+      - SAST findings with details
+      - SCA vulnerabilities (CVEs)
+      - SCA license violations
+
+    Args:
+        app_id:      Veracode numeric application ID.
+        build_id:    Build ID (optional; omit to use the most recent build).
+        output_path: Optional path to save the report. If omitted the markdown
+                     content is returned directly without saving.
+        app_name:    Optional application name for the report header.
+
+    Returns:
+        Markdown-formatted security report, and file path if saved.
+    """
+    client = _client()
+
+    status_info = client.get_build_info(app_id, build_id or None)
+    status      = status_info.get("status", "")
+    actual_bid  = build_id or status_info.get("build_id", "")
+
+    if status != "Results Ready":
+        return (
+            f"Scan not complete yet.\n"
+            f"  build_id : {actual_bid}\n"
+            f"  status   : {status}\n\n"
+            "Call get_scan_status to keep polling."
+        )
+
+    report = client.generate_security_report_markdown(
+        app_id=app_id,
+        build_id=actual_bid,
+        app_name=app_name,
+    )
+
+    if output_path:
+        from pathlib import Path
+        Path(output_path).write_text(report, encoding="utf-8")
+        return f"Report saved to: {output_path}\n\n{report}"
+
+    return report
+
+
+@mcp.tool()
+def get_agent_sca_findings(
+    cve_id: str = "",
+    workspace_name: str = "",
+    project_name: str = "",
+) -> str:
+    """
+    Retrieve Agent SCA (SourceClear / repository scan) vulnerability findings.
+
+    This queries the /srcclr/v3 API which covers findings from agent-based and
+    repository scans — the same findings visible in the Veracode portal under
+    "Type: Repository". These are distinct from the Upload API policy scan
+    results returned by get_sca_findings / get_sca_vulnerabilities.
+
+    Use this tool when:
+      - A CVE appears in the portal under a repository/agent scan
+      - You want to check if a specific CVE affects any project
+      - The finding has a branch / PR context
+
+    Args:
+        cve_id:         Optional CVE identifier to filter on (e.g. "CVE-2024-12345").
+                        Leave blank to retrieve all open findings.
+        workspace_name: Optional substring to filter by workspace name.
+        project_name:   Optional substring to filter by project name.
+
+    Returns:
+        Formatted report of Agent SCA findings with workspace, project, branch,
+        affected library, CVSS score, and description.
+    """
+    client   = _client()
+    findings = client.get_agent_sca_findings(
+        cve_id=cve_id,
+        workspace_name=workspace_name,
+        project_name=project_name,
+    )
+    return client.format_agent_sca_report(findings, cve_id=cve_id)
 
 
 # ── entry point ───────────────────────────────────────────────────────────────

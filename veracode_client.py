@@ -520,3 +520,502 @@ class VeracodeClient:
                 break
             page += 1
         return issues
+
+    # ── policy compliance ──────────────────────────────────────────────────────
+
+    def get_policy_summary(self, build_id: str) -> dict:
+        """
+        Parse policy compliance information from a detailed report XML.
+
+        Returns a dict with:
+          - policy_status: "Pass" or "Did Not Pass"
+          - policy_name: Name of the applied policy
+          - sast_score: Static analysis score (0-100)
+          - sast_rating: Letter rating (A-F)
+          - sca_violates_policy: Whether SCA components violate policy
+          - sca_components_violated: Number of components violating policy
+          - sca_violation_details: List of violating components with reasons
+          - grace_period_expired: Whether the grace period has expired
+          - total_flaws: Total SAST flaws
+          - flaws_not_mitigated: Open SAST flaws
+        """
+        report_xml = self.get_detailed_report_xml(build_id)
+        root = ET.fromstring(report_xml)
+        ns = {"vc": _NS_REPORT}
+
+        policy_status         = root.get("policy_compliance_status", "Unknown")
+        policy_name           = root.get("policy_name",              "Unknown")
+        grace_period_expired  = root.get("grace_period_expired",     "false") == "true"
+        total_flaws           = root.get("total_flaws",              "0")
+        flaws_not_mitigated   = root.get("flaws_not_mitigated",      "0")
+
+        static_elem = root.find(".//vc:static-analysis", ns)
+        sast_score  = static_elem.get("score",  "") if static_elem is not None else ""
+        sast_rating = static_elem.get("rating", "") if static_elem is not None else ""
+
+        sca_violates_policy     = False
+        sca_components_violated = 0
+        sca_violation_details: list[dict] = []
+
+        for elem in root.iter():
+            tag = elem.tag.lower()
+            if "software_composition_analysis" in tag:
+                sca_violates_policy     = elem.get("violate_policy",             "false") == "true"
+                sca_components_violated = int(elem.get("components_violated_policy", "0"))
+            if "component" in tag and elem.get("component_affects_policy_compliance") == "true":
+                violating_licenses = [
+                    {
+                        "name":        lic.get("name",        ""),
+                        "spdx_id":     lic.get("spdx_id",     ""),
+                        "risk_rating": lic.get("risk_rating", ""),
+                    }
+                    for child in elem if "licenses" in child.tag.lower()
+                    for lic in child
+                    if lic.get("license_affects_policy_compliance") == "true"
+                ]
+                violated_rules = [
+                    rule.get("desc", rule.get("description", ""))
+                    for child in elem if "violated_policy_rules" in child.tag.lower()
+                    for rule in child
+                ]
+                sca_violation_details.append({
+                    "library":             elem.get("library",  ""),
+                    "version":             elem.get("version",  ""),
+                    "violating_licenses":  violating_licenses,
+                    "violated_rules":      violated_rules,
+                })
+
+        return {
+            "policy_status":           policy_status,
+            "policy_name":             policy_name,
+            "sast_score":              sast_score,
+            "sast_rating":             sast_rating,
+            "sca_violates_policy":     sca_violates_policy,
+            "sca_components_violated": sca_components_violated,
+            "sca_violation_details":   sca_violation_details,
+            "grace_period_expired":    grace_period_expired,
+            "total_flaws":             total_flaws,
+            "flaws_not_mitigated":     flaws_not_mitigated,
+        }
+
+    def format_policy_report(self, summary: dict) -> str:
+        """Format a get_policy_summary result as a readable plain-text report."""
+        risk_names = {"1": "Low", "2": "Medium", "3": "High", "4": "High", "5": "Critical"}
+        status_icon = "PASS" if summary["policy_status"] == "Pass" else "FAIL"
+
+        lines = [
+            "=" * 70,
+            f"  POLICY COMPLIANCE: {status_icon}",
+            "=" * 70,
+            "",
+            f"  Policy: {summary['policy_name']}",
+            f"  Status: {summary['policy_status']}",
+            "",
+            "  SAST (Static Analysis):",
+            f"    Score: {summary['sast_score']}/100 (Rating: {summary['sast_rating']})",
+            f"    Flaws: {summary['flaws_not_mitigated']} open / {summary['total_flaws']} total",
+            "",
+            "  SCA (Software Composition Analysis):",
+            f"    Violates Policy: {'Yes' if summary['sca_violates_policy'] else 'No'}",
+            f"    Components Violated: {summary['sca_components_violated']}",
+            "",
+            f"  Grace Period Expired: {'Yes' if summary['grace_period_expired'] else 'No'}",
+            "",
+        ]
+
+        if summary["policy_status"] != "Pass":
+            lines += ["  " + "-" * 68, "  FAILURE REASONS:", "  " + "-" * 68]
+            if summary["sca_violates_policy"] and summary.get("sca_violation_details"):
+                lines.append("")
+                lines.append("  SCA LICENSE VIOLATIONS:")
+                for detail in summary["sca_violation_details"]:
+                    lines.append(f"    - {detail['library']} v{detail['version']}")
+                    for rule in detail.get("violated_rules", []):
+                        lines.append(f"        Rule: {rule}")
+                    for lic in detail.get("violating_licenses", []):
+                        risk = risk_names.get(lic.get("risk_rating", ""), lic.get("risk_rating", ""))
+                        lines.append(f"        License: {lic['name']} ({lic['spdx_id']}) - Risk: {risk}")
+            elif summary["sca_violates_policy"]:
+                lines.append(f"    - SCA: {summary['sca_components_violated']} component(s) violate license policy")
+            if summary["grace_period_expired"]:
+                lines += ["", "  GRACE PERIOD:", "    - Grace period has expired for open findings"]
+            lines.append("")
+
+        return "\n".join(lines)
+
+    # ── SCA components & license compliance ────────────────────────────────────
+
+    def get_sca_components(self, build_id: str) -> list[dict]:
+        """
+        Parse SCA component data (including licenses) from a detailed report.
+
+        Returns a list of dicts containing library, version, vulnerabilities,
+        licenses (with policy status), and violated policy rules.
+        """
+        report_xml = self.get_detailed_report_xml(build_id)
+        root = ET.fromstring(report_xml)
+
+        components = []
+        for elem in root.iter():
+            if "component" not in elem.tag.lower() or not elem.get("library"):
+                continue
+
+            licenses: list[dict] = []
+            for child in elem:
+                if "licenses" in child.tag.lower():
+                    for lic in child:
+                        licenses.append({
+                            "name":           lic.get("name",         ""),
+                            "spdx_id":        lic.get("spdx_id",      ""),
+                            "risk_rating":    lic.get("risk_rating",  ""),
+                            "affects_policy": lic.get("license_affects_policy_compliance", "false") == "true",
+                        })
+                elif "license" in child.tag.lower():
+                    licenses.append({
+                        "name":           child.get("name",         ""),
+                        "spdx_id":        child.get("spdx_id",      ""),
+                        "risk_rating":    child.get("risk_rating",  ""),
+                        "affects_policy": child.get("license_affects_policy_compliance", "false") == "true",
+                    })
+
+            violated_rules = [
+                {
+                    "type":        rule.get("type",  ""),
+                    "description": rule.get("desc",  rule.get("description", "")),
+                    "value":       rule.get("value", ""),
+                }
+                for child in elem if "violated_policy_rules" in child.tag.lower()
+                for rule in child
+            ]
+
+            components.append({
+                "library":        elem.get("library",      ""),
+                "version":        elem.get("version",      ""),
+                "file_name":      elem.get("file_name",    ""),
+                "vulnerabilities": int(elem.get("vulnerabilities", "0")),
+                "max_cvss_score": elem.get("max_cvss_score", ""),
+                "licenses":       licenses,
+                "affects_policy": elem.get("component_affects_policy_compliance", "false") == "true",
+                "violated_rules": violated_rules,
+            })
+
+        return components
+
+    def format_sca_licenses_report(
+        self, components: list[dict], policy_only: bool = False
+    ) -> str:
+        """Format SCA license information as a readable report."""
+        if policy_only:
+            components = [c for c in components if c["affects_policy"]]
+
+        if not components:
+            return "No SCA license issues found." if policy_only else "No SCA components found."
+
+        risk_names = {"1": "Low", "2": "Medium", "3": "High", "4": "High", "5": "Critical"}
+        policy_violations = [c for c in components if c["affects_policy"]]
+
+        lines = [
+            "=" * 70,
+            "  SCA LICENSE REPORT",
+            f"  Total Components: {len(components)}",
+            f"  Policy Violations: {len(policy_violations)}",
+            "=" * 70,
+            "",
+        ]
+
+        if policy_violations:
+            lines += ["POLICY VIOLATIONS:", "-" * 70]
+            for c in policy_violations:
+                lines.append(f"\n  {c['library']} v{c['version']}")
+                for rule in c.get("violated_rules", []):
+                    lines.append(f"    VIOLATION: {rule['description']} (Rule: {rule['type']})")
+                if c["licenses"]:
+                    lines.append("    Licenses:")
+                    for lic in c["licenses"]:
+                        risk = risk_names.get(lic.get("risk_rating", ""), lic.get("risk_rating", ""))
+                        flag = " [VIOLATES POLICY]" if lic.get("affects_policy") else ""
+                        lines.append(f"      - {lic['name']} ({lic['spdx_id']}) - Risk: {risk}{flag}")
+                lines.append("")
+
+        if not policy_only and len(components) > len(policy_violations):
+            lines += ["", "ALL COMPONENTS:", "-" * 50]
+            for c in components:
+                if c["affects_policy"]:
+                    continue
+                lic_str = ", ".join(l["name"] for l in c["licenses"]) if c["licenses"] else "Unknown"
+                vuln_str = f" [{c['vulnerabilities']} vulns]" if c["vulnerabilities"] else ""
+                lines.append(f"  {c['library']} v{c['version']}: {lic_str}{vuln_str}")
+
+        return "\n".join(lines)
+
+    # ── markdown security report ───────────────────────────────────────────────
+
+    def generate_security_report_markdown(
+        self,
+        app_id: str,
+        build_id: str,
+        app_name: str = "",
+    ) -> str:
+        """
+        Generate a comprehensive security report in markdown format.
+
+        Covers policy compliance, SAST findings, SCA vulnerabilities, and
+        SCA license violations in a single markdown document.
+        """
+        import re
+        from datetime import datetime
+
+        risk_names = {"1": "Low", "2": "Medium", "3": "High", "4": "High", "5": "Critical"}
+
+        def sanitize_text(text: str) -> str:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            text = "\n".join(line.rstrip() for line in text.split("\n"))
+            def wrap_url(match):
+                prefix = match.group(1) or ""
+                url    = match.group(2)
+                suffix = match.group(3) or ""
+                if prefix == "(" and suffix == ")":
+                    return f"(<{url}>)"
+                return f"{prefix}<{url}>{suffix}"
+            text = re.sub(r'(\()?(?<!<)(https?://[^\s<>\[\]()]+)(\))?', wrap_url, text)
+            return text
+
+        policy_summary  = self.get_policy_summary(build_id)
+        report_xml      = self.get_detailed_report_xml(build_id)
+        sast_findings   = self.parse_findings(report_xml)
+        sca_components  = self.get_sca_components(build_id)
+        # Fetch SCA CVEs via workspace REST API if workspace tools are available,
+        # or fall back to the XML-parsed SCA findings.
+        sca_vulns_xml   = self.parse_sca_findings(report_xml)
+
+        policy_violating = [c for c in sca_components if c["affects_policy"]]
+
+        title = app_name or f"Application {app_id}"
+        lines = [
+            f"# {title} - Security Report",
+            "",
+            f"**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"**Build ID:** {build_id}",
+            "",
+            "## Policy Status",
+            "",
+            f"- **Overall Status:** {'PASS' if policy_summary['policy_status'] == 'Pass' else 'FAIL'}",
+            f"- **Policy:** {policy_summary['policy_name']}",
+            f"- **SAST Score:** {policy_summary['sast_score']}/100 ({policy_summary['sast_rating']})",
+            f"- **SAST Flaws:** {policy_summary['flaws_not_mitigated']} open / {policy_summary['total_flaws']} total",
+            f"- **SCA Violations:** {policy_summary['sca_components_violated']} components",
+            f"- **Grace Period:** {'Expired' if policy_summary['grace_period_expired'] else 'Active'}",
+            "",
+        ]
+
+        if policy_summary["policy_status"] != "Pass":
+            lines += ["### Failure Reasons", ""]
+            if policy_summary.get("sca_violation_details"):
+                lines += [
+                    "**SCA License Violations:**", "",
+                    "| Library | Violating License | Risk | Rule |",
+                    "| ------- | ----------------- | ---- | ---- |",
+                ]
+                for detail in policy_summary["sca_violation_details"]:
+                    for lic in detail.get("violating_licenses", []):
+                        risk = risk_names.get(lic.get("risk_rating", ""), lic.get("risk_rating", ""))
+                        rule = (detail.get("violated_rules") or [""])[0]
+                        lines.append(
+                            f"| {detail['library']} v{detail['version']} "
+                            f"| {lic['name']} ({lic['spdx_id']}) | {risk} | {rule} |"
+                        )
+                lines.append("")
+            if policy_summary["grace_period_expired"]:
+                lines += ["**Grace Period:** Expired for open findings", ""]
+
+        # SAST Findings
+        lines += ["## SAST Findings", ""]
+        if sast_findings:
+            lines += [f"Total: **{len(sast_findings)}** findings", ""]
+            lines += [
+                "| # | Severity | CWE | Category | File | Line |",
+                "| - | -------- | --- | -------- | ---- | ---- |",
+            ]
+            for idx, f in enumerate(sast_findings, 1):
+                if "error" in f:
+                    continue
+                flag = " [POLICY]" if f.get("affects_policy") == "true" else ""
+                lines.append(
+                    f"| {idx} | {f['severity_name']}{flag} | CWE-{f['cweid']} "
+                    f"| {f['category']} | `{f['source_file']}` | {f['line']} |"
+                )
+            lines.append("")
+            lines += ["### Finding Details", ""]
+            for idx, f in enumerate(sast_findings, 1):
+                if "error" in f:
+                    continue
+                desc = sanitize_text(f['description'][:500] + ("..." if len(f['description']) > 500 else ""))
+                lines += [
+                    f"#### [{idx}] CWE-{f['cweid']}: {f['category']}", "",
+                    f"- **Severity:** {f['severity_name']} (Level {f['severity']})",
+                    f"- **File:** `{f['source_file']}:{f['line']}`",
+                    f"- **Policy Violation:** {f.get('affects_policy', 'false')}",
+                    f"- **Remediation Effort:** {f['remediation_effort']}",
+                    "", "**Description:**", "", f"> {desc}", "",
+                ]
+        else:
+            lines += ["No SAST findings.", ""]
+
+        # SCA Vulnerabilities (from XML)
+        lines += ["## SCA Vulnerabilities", ""]
+        if sca_vulns_xml:
+            lines += [f"Total: **{len(sca_vulns_xml)}** vulnerabilities", ""]
+            lines += [
+                "| Library | Version | CVEs | Max CVSS |",
+                "| ------- | ------- | ---- | -------- |",
+            ]
+            for c in sca_vulns_xml:
+                cve_list = ", ".join(c.get("cves", [])) or "—"
+                lines.append(f"| {c['library']} | {c['version']} | {cve_list} | {c.get('max_cvss_score', '')} |")
+            lines.append("")
+        else:
+            lines += ["No SCA vulnerabilities found.", ""]
+
+        # SCA License Issues
+        lines += ["## SCA License Issues", ""]
+        if policy_violating:
+            lines.append(f"Total: **{len(policy_violating)}** components with license violations")
+            lines.append("")
+            for c in policy_violating:
+                lines += [f"### {c['library']} v{c['version']}", ""]
+                for rule in c.get("violated_rules", []):
+                    lines.append(f"**Violation:** {rule['description']} (Rule: {rule['type']})")
+                lines.append("")
+                lines += [
+                    "| License | SPDX ID | Risk | Violates Policy |",
+                    "| ------- | ------- | ---- | --------------- |",
+                ]
+                for lic in c.get("licenses", []):
+                    risk    = risk_names.get(lic.get("risk_rating", ""), lic.get("risk_rating", ""))
+                    violates = "Yes" if lic.get("affects_policy") else "No"
+                    lines.append(f"| {lic['name']} | {lic['spdx_id']} | {risk} | {violates} |")
+                lines.append("")
+        else:
+            lines += ["No license policy violations.", ""]
+
+        return "\n".join(lines)
+
+    # ── Agent SCA (SourceClear) findings ──────────────────────────────────────
+
+    def get_agent_sca_findings(
+        self,
+        cve_id: str = "",
+        workspace_name: str = "",
+        project_name: str = "",
+    ) -> list[dict]:
+        """
+        Fetch Agent SCA (SourceClear) vulnerability findings.
+
+        Queries the /srcclr/v3 REST API which covers repository/agent scans
+        — distinct from the Upload API policy scan results.
+
+        Args:
+            cve_id:         Optional CVE to filter on (e.g. "CVE-2024-12345").
+            workspace_name: Optional workspace name substring filter.
+            project_name:   Optional project name substring filter.
+
+        Returns a list of finding dicts with workspace, project, branch, cve_id,
+        cvss_score, severity, library, version, and description.
+        """
+        try:
+            workspace_data = self._get_rest("/srcclr/v3/workspaces", params={"size": 100})
+        except requests.HTTPError as e:
+            return [{"error": f"Failed to list workspaces: {e}"}]
+
+        workspaces = workspace_data.get("_embedded", {}).get("workspaces", [])
+        if workspace_name:
+            workspaces = [w for w in workspaces if workspace_name.lower() in w.get("name", "").lower()]
+        if not workspaces:
+            return [{"error": "No matching workspaces found."}]
+
+        all_findings: list[dict] = []
+
+        for workspace in workspaces:
+            ws_id   = workspace.get("id",   "")
+            ws_name = workspace.get("name", "")
+            params: dict = {"size": 500}
+            if cve_id:
+                params["cve"] = cve_id
+            try:
+                issues_data = self._get_rest(
+                    f"/srcclr/v3/workspaces/{ws_id}/issues",
+                    params=params,
+                )
+            except requests.HTTPError:
+                continue
+
+            for item in issues_data.get("_embedded", {}).get("issues", []):
+                issue   = item.get("issue", item)
+                library = item.get("library", {})
+                project = item.get("project", {})
+                cve_obj    = issue.get("cve") or {}
+                cve_name   = (
+                    issue.get("cve_id") or cve_obj.get("cveId") or cve_obj.get("name") or ""
+                )
+                cvss_score = (
+                    cve_obj.get("cvssScore") or cve_obj.get("score")
+                    or issue.get("cvssScore") or ""
+                )
+                finding = {
+                    "workspace":   ws_name,
+                    "project":     project.get("name",    item.get("project_name", "")),
+                    "branch":      project.get("branch",  item.get("branch",       "")),
+                    "cve_id":      cve_name,
+                    "cvss_score":  str(cvss_score),
+                    "severity":    issue.get("severity") or cve_obj.get("severity") or "",
+                    "library":     library.get("name",    item.get("library_name", "")),
+                    "version":     library.get("version", item.get("version",      "")),
+                    "description": (issue.get("description") or "")[:500],
+                    "ignored":     item.get("ignored", False),
+                    "fixed":       item.get("fixed",   False),
+                    "scan_id":     str(item.get("scan_id") or issue.get("scan_id") or ""),
+                }
+                all_findings.append(finding)
+
+        if project_name:
+            all_findings = [f for f in all_findings if project_name.lower() in f.get("project", "").lower()]
+
+        all_findings.sort(
+            key=lambda f: float(f["cvss_score"]) if f.get("cvss_score") else 0,
+            reverse=True,
+        )
+        return all_findings
+
+    def format_agent_sca_report(self, findings: list[dict], cve_id: str = "") -> str:
+        """Format Agent SCA findings as a readable plain-text report."""
+        if not findings:
+            target = f" for {cve_id}" if cve_id else ""
+            return f"No Agent SCA findings found{target}."
+        if findings and "error" in findings[0]:
+            return f"Error: {findings[0]['error']}"
+
+        header = f"  AGENT SCA FINDINGS REPORT{f'  —  {cve_id}' if cve_id else ''}"
+        lines = [
+            "=" * 70,
+            header,
+            f"  Total: {len(findings)}",
+            "=" * 70,
+            "",
+        ]
+        for idx, f in enumerate(findings, start=1):
+            flags    = (["IGNORED"] if f.get("ignored") else []) + (["FIXED"] if f.get("fixed") else [])
+            flag_str = f"  [{', '.join(flags)}]" if flags else ""
+            lines += [
+                f"[{idx}] {f['cve_id']} (CVSS: {f['cvss_score']}) — {f['severity']}{flag_str}",
+                f"     Library    : {f['library']} {f['version']}",
+                f"     Workspace  : {f['workspace']}",
+                f"     Project    : {f['project']}",
+                f"     Branch     : {f['branch']}",
+            ]
+            if f.get("scan_id"):
+                lines.append(f"     Scan ID    : {f['scan_id']}")
+            if f.get("description"):
+                desc = f['description']
+                lines.append(f"     Description: {desc[:200]}{'...' if len(desc) > 200 else ''}")
+            lines.append("")
+        return "\n".join(lines)
